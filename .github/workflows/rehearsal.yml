@@ -67,7 +67,10 @@ jobs:
           Start-Process "$app\rrit_insight_collector.exe" "--selftest $pwd\priv.txt 6" -Wait
           "--- private window"; Get-Content priv.txt -Encoding UTF8
           Check (-not ((Get-Content priv.txt -Raw) -match 'url=\S*example.org')) 'private window address not recorded'
-          Start-Sleep 40
+          "--- Chrome, with someone at the mouse"
+          Add-Type 'using System;using System.Runtime.InteropServices;public class M{[DllImport("user32.dll")]public static extern void mouse_event(uint f,int x,int y,uint d,UIntPtr e);}'
+          Start-Process "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" '--no-first-run --no-default-browser-check --new-window https://www.iana.org/help/example-domains'
+          1..45 | ForEach-Object { [M]::mouse_event(1, 5 * (1 - 2 * ($_ % 2)), 0, 0, [UIntPtr]::Zero); Start-Sleep 1 }
           "=== service"
           Get-Content "$col\collector.log","$col\status.json"
           $h = Get-CimInstance Win32_Process -Filter "Name='rrit_insight_collector.exe'"; $h | Format-Table ProcessId, SessionId, CommandLine -AutoSize
@@ -81,6 +84,9 @@ jobs:
           $ev = Get-ChildItem "$col\events-*.jsonl" -ErrorAction SilentlyContinue
           if ($ev) { Get-Content $ev.FullName -Tail 8 }
           Check ($null -ne $ev) 'events written'
+          $all = $ev | Get-Content -Encoding UTF8 | ConvertFrom-Json
+          Check ($all | Where-Object { $_.url -like 'https://*iana.org/help/example-domains*' -and -not $_.idle }) 'Chrome address recorded as active time'
+          Check ($all | Where-Object { $_.url -like 'https://example.com/*' -and $_.idle }) 'time with nobody there recorded as idle'
           $acl = (Get-Acl $col).Access.IdentityReference.Value; "folder access: $($acl -join ', ')"
           Check (-not ($acl -match 'Users|Everyone')) 'ordinary users cannot open the data folder'
           if ($ev) { $fa = (Get-Acl $ev[0].FullName).Access.IdentityReference.Value; Check (-not ($fa -match 'Users|Everyone')) 'nor the files in it' }
@@ -90,9 +96,12 @@ jobs:
           "=== ActivityWatch removal"
           & "$app\watchdog.ps1"
           Check (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe") 'not removed before the collector is proven'
+          # Make this PC look as if the collector has been working for hours.
           Stop-Service 'RR-IT Insight Pusher'
-          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
-          "{`"sinceEpoch`":$($now-20000),`"activeSeconds`":4000,`"lastEpoch`":$now}" | Set-Content "$app\collector-proven.json" -Encoding ascii
+          Set-Content age.py "import sqlite3,time,sys`nc=sqlite3.connect(sys.argv[1])`nfor k,v in (('collector_since',time.time()-20000),('collector_active_seconds',4000)): c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,str(v)))`nc.commit()" -Encoding ascii
+          python age.py "$data\state\state.sqlite3"
+          Start-Service 'RR-IT Insight Pusher'; Start-Sleep 45
+          Get-Content "$app\collector-proven.json"
           & "$app\watchdog.ps1"
           Get-Content "$data\watchdog.log" -Tail 12
           Check (-not (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe")) 'ActivityWatch uninstalled'

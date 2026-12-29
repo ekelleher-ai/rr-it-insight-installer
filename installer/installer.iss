@@ -991,8 +991,13 @@ begin
     // Ask once, up front, since removing ActivityWatch is a bigger action
     // than a normal "uninstall this app" click and worth confirming.
     // Only PCs upgraded from before v2.1.0 can still have it.
-    RemoveAw := IDNO;
-    if FindActivityWatchDir() <> '' then
+    // Never ask in a silent uninstall: nobody would see the question and it
+    // would wait forever. Full removal is the documented behaviour.
+    if FindActivityWatchDir() = '' then
+      RemoveAw := IDNO
+    else if UninstallSilent() then
+      RemoveAw := IDYES
+    else
       RemoveAw := MsgBox(
         'This will also stop and remove ActivityWatch, the tracking agent ' +
         'RR-IT Insight installed on this computer. Continue?',
