@@ -1,0 +1,106 @@
+name: Upgrade rehearsal (test branches only)
+# Installs the current release, upgrades it to this branch's build, and checks
+# the result on a real Windows machine. Uploads are blocked, publishes nothing.
+on:
+  push:
+    branches: ['collector-*']
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7.0.0
+        with: { python-version: "3.11" }
+      - name: Build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          pip install -q -r pusher/requirements.txt pyinstaller
+          foreach ($n in 'aw_pusher','usb_watcher') { pyinstaller --onefile --noconsole --name $n --distpath installer\staging pusher\$n.py 2>&1 | Select-Object -Last 1 }
+          dotnet run --project collector\tests\Tests.csproj; if ($LASTEXITCODE) { throw 'collector tests' }
+          python pusher\test_collector.py; if ($LASTEXITCODE) { throw 'pusher tests' }
+          dotnet build collector\src\Collector.csproj -c Release; if ($LASTEXITCODE) { throw 'collector build' }
+          Copy-Item collector\src\bin\Release\net472\rrit_insight_collector.exe installer\staging\
+          choco install innosetup nssm -y --no-progress | Select-Object -Last 2
+          $nssm = Get-ChildItem C:\ProgramData\chocolatey\lib\nssm -Recurse -Filter nssm.exe | Where-Object FullName -match 'win64' | Select-Object -First 1
+          Copy-Item $nssm.FullName installer\staging\nssm.exe
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q installer\installer.iss; if ($LASTEXITCODE) { throw 'ISCC' }
+          Get-Item installer\Output\*.exe | Format-Table Name, Length
+      - name: Rehearse
+        shell: powershell
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $script:bad = 0
+          function Check($ok, $what) { if ($ok) { "PASS  $what" } else { "FAIL  $what"; $script:bad++ } }
+          "127.0.0.1 rrit-receiver.ekelleher.workers.dev`n127.0.0.1 2wgpdcmeym.zite.so" | Add-Content C:\Windows\System32\drivers\etc\hosts
+          $app = "$env:ProgramFiles\RR-IT Insight"; $data = "$env:ProgramData\RR-IT Insight"; $col = "$data\collector"
+          "This process is in session $((Get-Process -Id $PID).SessionId)"; query session
+          "=== current release"
+          gh release download v2.0.0.22 --repo $env:GITHUB_REPOSITORY --pattern RR-IT-Insight-Setup.exe --dir old
+          Start-Process old\RR-IT-Insight-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          Start-Sleep 45
+          Check (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe") 'old release installed ActivityWatch'
+          Check ((Get-Service 'RR-IT Insight Pusher').Status -eq 'Running') 'old uploader running'
+          "=== upgrade, exactly as the auto-updater runs it"
+          Start-Process installer\Output\RR-IT-Insight-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /RRITUPDATE=1 /LOG=up.log' -Wait
+          Check ((Get-Content "$app\version.txt") -eq '2.1.0.0') 'version is 2.1.0.0'
+          Check ((Get-Service 'RR-IT Insight Collector').Status -eq 'Running') 'collector service running'
+          Check ((Get-Service 'RR-IT Insight Pusher').Status -eq 'Running') 'uploader running after upgrade'
+          Check (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe") 'ActivityWatch left alone by the upgrade'
+          Select-String up.log -Pattern 'warnings:|did not|Failed to' | ForEach-Object Line
+          "=== browser"
+          $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
+          Start-Process $edge '--no-first-run --new-window https://example.com/some/page'
+          Start-Sleep 15
+          Start-Process "$app\rrit_insight_collector.exe" "--selftest $pwd\self.txt 12" -Wait
+          "--- what the helper sees"; Get-Content self.txt -Encoding UTF8
+          Check ((Get-Content self.txt -Raw) -match 'url=https://example.com/some/page') 'address read from Edge without an extension'
+          Start-Process $edge '--no-first-run --inprivate https://example.org/private'
+          Start-Sleep 10
+          Start-Process "$app\rrit_insight_collector.exe" "--selftest $pwd\priv.txt 6" -Wait
+          "--- private window"; Get-Content priv.txt -Encoding UTF8
+          Check (-not ((Get-Content priv.txt -Raw) -match 'url=\S*example.org')) 'private window address not recorded'
+          Start-Sleep 40
+          "=== service"
+          Get-Content "$col\collector.log","$col\status.json"
+          $h = Get-CimInstance Win32_Process -Filter "Name='rrit_insight_collector.exe'"; $h | Format-Table ProcessId, SessionId, CommandLine -AutoSize
+          $helper = $h | Where-Object CommandLine -match '--session'
+          Check ($null -ne $helper) 'helper running in a user session'
+          if ($helper) {
+            Stop-Process -Id $helper.ProcessId -Force; Start-Sleep 6
+            $n = Get-CimInstance Win32_Process -Filter "Name='rrit_insight_collector.exe'" | Where-Object CommandLine -match '--session'
+            Check ($n -and $n.ProcessId -ne $helper.ProcessId) 'helper comes straight back when closed'
+          }
+          $ev = Get-ChildItem "$col\events-*.jsonl" -ErrorAction SilentlyContinue
+          if ($ev) { Get-Content $ev.FullName -Tail 8 }
+          Check ($null -ne $ev) 'events written'
+          $acl = (Get-Acl $col).Access.IdentityReference.Value; "folder access: $($acl -join ', ')"
+          Check (-not ($acl -match 'Users|Everyone')) 'ordinary users cannot open the data folder'
+          if ($ev) { $fa = (Get-Acl $ev[0].FullName).Access.IdentityReference.Value; Check (-not ($fa -match 'Users|Everyone')) 'nor the files in it' }
+          Start-Sleep 35
+          Get-Content "$data\pusher.log" -Tail 12
+          Check ((Get-Content "$data\pusher.log" -Raw) -match 'Now using the RR-IT Insight Collector') 'uploader changed over'
+          "=== ActivityWatch removal"
+          & "$app\watchdog.ps1"
+          Check (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe") 'not removed before the collector is proven'
+          Stop-Service 'RR-IT Insight Pusher'
+          $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          "{`"sinceEpoch`":$($now-20000),`"activeSeconds`":4000,`"lastEpoch`":$now}" | Set-Content "$app\collector-proven.json" -Encoding ascii
+          & "$app\watchdog.ps1"
+          Get-Content "$data\watchdog.log" -Tail 12
+          Check (-not (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe")) 'ActivityWatch uninstalled'
+          Check (-not (Get-Process aw-* -ErrorAction SilentlyContinue)) 'nothing of it still running'
+          Check (-not (Get-ScheduledTask 'RR-IT Insight ActivityWatch' -ErrorAction SilentlyContinue)) 'its task is gone'
+          Check (-not (Get-ItemProperty HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist -ErrorAction SilentlyContinue).'1') 'extension policy gone'
+          "=== reinstall over the top, then uninstall"
+          Start-Process installer\Output\RR-IT-Insight-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait
+          Check ((Get-Service 'RR-IT Insight Collector').Status -eq 'Running') 'reinstall works'
+          Check (-not ((Get-ChildItem $col -File | ForEach-Object { (Get-Acl $_.FullName).Access.IdentityReference.Value }) -match 'Users')) 'files still private after a reinstall'
+          Start-Process "$app\unins000.exe" '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -Wait; Start-Sleep 8
+          Check (-not (Get-Service 'RR-IT Insight*' -ErrorAction SilentlyContinue)) 'uninstall removes both services'
+          Check (-not (Test-Path $data)) 'uninstall removes the data'
+          "$script:bad failed"; if ($script:bad) { exit 1 }; exit 0
