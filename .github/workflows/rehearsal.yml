@@ -24,9 +24,12 @@ jobs:
           python pusher\test_collector.py; if ($LASTEXITCODE) { throw 'pusher tests' }
           dotnet build collector\src\Collector.csproj -c Release; if ($LASTEXITCODE) { throw 'collector build' }
           Copy-Item collector\src\bin\Release\net472\rrit_insight_collector.exe installer\staging\
-          choco install innosetup nssm -y --no-progress | Select-Object -Last 2
-          $nssm = Get-ChildItem C:\ProgramData\chocolatey\lib\nssm -Recurse -Filter nssm.exe | Where-Object FullName -match 'win64' | Select-Object -First 1
-          Copy-Item $nssm.FullName installer\staging\nssm.exe
+          choco install innosetup -y --no-progress | Select-Object -Last 1
+          foreach ($u in 'https://nssm.cc/release/nssm-2.24.zip','https://web.archive.org/web/20250206084707id_/https://nssm.cc/release/nssm-2.24.zip') {
+            try { Invoke-WebRequest $u -OutFile n.zip -TimeoutSec 60; if ((Get-FileHash n.zip).Hash -eq '727d1e42275c605e0f04aba98095c38a8e1e46def453cdffce42869428aa6743') { break } } catch { "$u : $_" }
+          }
+          if ((Get-FileHash n.zip).Hash -ne '727d1e42275c605e0f04aba98095c38a8e1e46def453cdffce42869428aa6743') { throw 'nssm' }
+          Expand-Archive n.zip n -Force; Copy-Item n\nssm-2.24\win64\nssm.exe installer\staging\nssm.exe
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" /Q installer\installer.iss; if ($LASTEXITCODE) { throw 'ISCC' }
           Get-Item installer\Output\*.exe | Format-Table Name, Length
       - name: Rehearse
