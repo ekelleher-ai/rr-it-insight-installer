@@ -214,6 +214,17 @@ jobs:
           timestamp-rfc3161: http://timestamp.acs.microsoft.com
           timestamp-digest: SHA256
 
+      - name: Check the signatures
+        if: vars.SIGNING_CLIENT_ID != ''
+        shell: pwsh
+        run: |
+          $files = @('rrit_insight_collector','aw_pusher','usb_watcher' | ForEach-Object { "installer\staging\$_.exe" }) + 'installer\Output\${{ steps.flavour.outputs.artifact }}.exe'
+          foreach ($f in $files) {
+            $sig = Get-AuthenticodeSignature $f
+            "$f : $($sig.Status) | $($sig.SignerCertificate.Subject) | timestamped: $($null -ne $sig.TimeStamperCertificate)"
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'RAPID RESPONSE IT LTD' -or -not $sig.TimeStamperCertificate) { throw "$f is not properly signed" }
+          }
+
       - name: Sign release manifest (auto-update)
         if: steps.flavour.outputs.preset != 'true'
         env:
