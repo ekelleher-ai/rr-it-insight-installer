@@ -103,7 +103,7 @@ no longer starts), and ActivityWatch's old history in the user's AppData.
 
 ### Code signing
 Builds are signed as RAPID RESPONSE IT LTD through Microsoft Artifact Signing
-once the `SIGNING_*` repository variables are set (see build.yml). A tag build
+once the `SIGNING_*` variables are set in the `signing` environment (see build.yml). A tag build
 without them fails.
 
 ## v2.0.0.22: locked/encrypted USB sticks no longer report every file as written
