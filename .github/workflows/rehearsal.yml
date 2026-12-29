@@ -100,7 +100,7 @@ jobs:
           Stop-Service 'RR-IT Insight Pusher'
           Set-Content age.py "import sqlite3,time,sys`nc=sqlite3.connect(sys.argv[1])`nfor k,v in (('collector_since',time.time()-20000),('collector_active_seconds',4000)): c.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(k,str(v)))`nc.commit()" -Encoding ascii
           python age.py "$data\state\state.sqlite3"
-          Start-Service 'RR-IT Insight Pusher'; Start-Sleep 45
+          Start-Service 'RR-IT Insight Pusher'; 1..80 | ForEach-Object { [M]::mouse_event(1, 5 * (1 - 2 * ($_ % 2)), 0, 0, [UIntPtr]::Zero); Start-Sleep 1 }
           Get-Content "$app\collector-proven.json"
           & "$app\watchdog.ps1"
           Get-Content "$data\watchdog.log" -Tail 12
