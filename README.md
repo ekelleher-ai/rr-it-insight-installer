@@ -68,6 +68,44 @@ investigation continues separately from this reliability rework.
 This should be tested end-to-end on a real Windows machine (ideally the Test
 Clint pilot laptop again) before being relied on for other clients.
 
+## v2.1.0.0: RR-IT Insight Collector replaces ActivityWatch
+
+`collector/` is RR-IT's own recorder: one small .NET Framework 4.7.2 program
+(built into Windows, no runtime to install). It replaces ActivityWatch **and**
+the browser extension. Sections below that describe ActivityWatch apply only
+to PCs still on 2.0.0.x.
+
+- **Service** "RR-IT Insight Collector" (LocalSystem, automatic) keeps a helper
+  running in the signed-in user's session and restarts it if it's closed.
+- **Helper** samples the front window and time since last input once a second.
+  Nothing on screen, no tray icon. It stays listed in Services and Installed apps:
+  staff must still be told about monitoring (UK GDPR).
+- **Websites** are read from the browser's address bar through Windows UI
+  Automation (Chrome, Edge, Firefox, Brave, Opera). It doesn't read page
+  content. Private/InPrivate windows get no website address.
+- **Idle** is unchanged: 3 minutes without input, counted from the last input.
+- **Data**: `C:\ProgramData\RR-IT Insight\collector` (SYSTEM and administrators
+  only), kept 7 days. `aw_pusher.exe` reads it and uploads exactly as before.
+- **Log**: `collector.log` in that folder.
+- **Check on a PC** (as the user): `rrit_insight_collector.exe --selftest %TEMP%\t.txt 60`
+  writes what it sees each second for a minute.
+
+### Upgrading a PC that has ActivityWatch
+1. The update adds the collector and leaves ActivityWatch alone.
+2. Once the collector has written events the pusher changes over, without
+   counting any time twice. If the collector never works, the PC stays on ActivityWatch.
+3. After 4 hours and 30 minutes of real activity, `watchdog.ps1` uninstalls
+   ActivityWatch and removes our forced-extension policy (only our entry).
+
+Not removed: an Edge extension someone added by hand (harmless, nothing
+listens to it now), a copy of ActivityWatch inside a user's own profile (stopped,
+no longer starts), and ActivityWatch's old history in the user's AppData.
+
+### Code signing
+Builds are signed as RAPID RESPONSE IT LTD through Microsoft Artifact Signing
+once the `SIGNING_*` repository variables are set (see build.yml). A tag build
+without them fails.
+
 ## v2.0.0.22: locked/encrypted USB sticks no longer report every file as written
 
 USB watcher only. A BitLocker To Go (or other password-protected) stick has a

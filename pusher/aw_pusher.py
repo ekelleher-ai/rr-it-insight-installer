@@ -133,7 +133,7 @@ VERSION_FILE = _app_dir() / "version.txt"
 # (LocalSystem) and the SYSTEM watchdog can.
 UPDATE_TARGET_FILE = _app_dir() / "update-target.json"
 UPDATE_STATUS_FILE = _app_dir() / "update-status.json"
-AGENT_VERSION_FALLBACK = "2.0.0.15"
+AGENT_VERSION_FALLBACK = "2.1.0.0"
 DEFAULT_STATE_DIR = _DATA_DIR / "state"
 DEFAULT_LOG_PATH = _DATA_DIR / "pusher.log"
 
@@ -528,6 +528,26 @@ class State:
             ],
         )
         self.conn.commit()
+
+    def enqueue_and_set(self, events: list[dict], key: str, value: str) -> None:
+        """Queue events and record the reading position in ONE transaction."""
+        now = _now_iso()
+        with self.conn:
+            self.conn.executemany(
+                "INSERT INTO outbox (app_or_domain, title, url, timestamp_iso, duration_seconds, idle_flag, queued_at_iso) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                [(e["appOrDomain"], e["title"], e["url"], e["timestamp"], e["durationSeconds"], int(e["idleFlag"]), now)
+                 for e in events],
+            )
+            self.conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, value))
+
+    def last_queued_end(self) -> float:
+        """Epoch up to which ActivityWatch's window time has been read (0 = never)."""
+        ends = [_parse_ts(ts).timestamp() + sent for ts, sent in
+                self.conn.execute("SELECT last_timestamp_iso, duration_sent FROM event_progress") if ts]
+        return max(ends, default=0.0)
 
     def peek_batch(self, limit: int) -> list[sqlite3.Row]:
         self.conn.row_factory = sqlite3.Row
@@ -1191,6 +1211,127 @@ def poll_once(aw: AWClient, state: State, cfg: Config, log: logging.Logger) -> N
     log.info("Queued %d events from AW (outbox now %d)", len(transformed), state.outbox_size())
 
 
+# --------------------------------------------------------------------------
+# RR-IT Insight Collector (v2.1.0+) - replaces ActivityWatch and the browser
+# extension. A small Windows service (collector/) writes finished events, one
+# JSON object per line, to ProgramData\\RR-IT Insight\\collector. Events never
+# overlap and never grow, so reading them is just "carry on from where I was".
+#
+# Change-over on a PC that already has ActivityWatch: ActivityWatch stays the
+# source until the collector is alive AND has written events. Then it is read
+# one last time, anything the collector recorded for that same stretch is
+# skipped, and it is never read again. watchdog.ps1 removes ActivityWatch once
+# collector-proven.json says the collector has delivered real activity for a
+# while, so a PC where the collector doesn't work keeps reporting as before.
+# --------------------------------------------------------------------------
+COLLECTOR_DIR = _DATA_DIR / "collector"
+COLLECTOR_PROVEN_FILE = _app_dir() / "collector-proven.json"
+COLLECTOR_ALIVE_SECONDS = 120
+COLLECTOR_READ_BYTES = 4 * 1024 * 1024
+
+
+def _collector_status() -> Optional[dict]:
+    try:
+        data = json.loads((COLLECTOR_DIR / "status.json").read_text(encoding="utf-8"))
+        age = time.time() - _parse_ts(data["at"]).timestamp()
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return data if -COLLECTOR_ALIVE_SECONDS <= age <= COLLECTOR_ALIVE_SECONDS else None
+
+
+def _collector_files() -> list[Path]:
+    try:
+        return sorted(COLLECTOR_DIR.glob("events-*.jsonl"))
+    except OSError:
+        return []
+
+
+def _collector_event(raw: bytes, not_before: float) -> Optional[dict]:
+    """One line -> one upload event. None for a damaged line or time that
+    ActivityWatch already reported before the change-over."""
+    try:
+        e = json.loads(raw)
+        start, duration = _parse_ts(e["timestamp"]), float(e["duration"])
+        app, title, url, idle = e.get("app") or "unknown", e.get("title") or "", e.get("url"), bool(e.get("idle"))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+    overlap = not_before - start.timestamp()
+    if overlap > 0:
+        start, duration = start + timedelta(seconds=overlap), duration - overlap
+    if duration <= 0:
+        return None
+    return {
+        "appOrDomain": _extract_domain(url) if url else app,
+        "title": title,
+        "url": url,
+        "timestamp": start.isoformat(),
+        "durationSeconds": duration,
+        "idleFlag": idle,
+    }
+
+
+def poll_collector(state: State, log: logging.Logger) -> None:
+    try:
+        name, offset = json.loads(state.get_setting("collector_position") or '["", 0]')
+        not_before = float(state.get_setting("collector_not_before") or 0)
+    except (ValueError, TypeError):
+        name, offset, not_before = "", 0, 0.0
+    for path in _collector_files():
+        if path.name < name:
+            continue
+        at = offset if path.name == name else 0
+        while True:
+            with open(path, "rb") as f:
+                f.seek(at)
+                chunk = f.read(COLLECTOR_READ_BYTES)
+            chunk = chunk[: chunk.rfind(b"\n") + 1]  # leave a half-written line for next time
+            if not chunk:
+                break
+            events = [x for x in (_collector_event(ln, not_before) for ln in chunk.splitlines()) if x]
+            at += len(chunk)
+            # One transaction: a crash can neither lose nor repeat events.
+            state.enqueue_and_set(events, "collector_position", json.dumps([path.name, at]))
+            if events:
+                log.info("Queued %d events from the collector (outbox now %d)", len(events), state.outbox_size())
+                _note_collector_proven(state, sum(x["durationSeconds"] for x in events if not x["idleFlag"]), log)
+
+    status = _collector_status()
+    current = status.get("current") if status else None
+    _current["app"] = (_extract_domain(current) if "://" in current else current) if current else None
+    _current["idle"] = bool(status and status.get("idle"))
+    _current["since"] = status.get("since") if status else None
+
+
+def _note_collector_proven(state: State, active_seconds: float, log: logging.Logger) -> None:
+    total = float(state.get_setting("collector_active_seconds") or 0) + active_seconds
+    state.set_setting("collector_active_seconds", str(total))
+    try:
+        COLLECTOR_PROVEN_FILE.write_text(json.dumps({
+            "sinceEpoch": int(float(state.get_setting("collector_since") or time.time())),
+            "activeSeconds": int(total), "lastEpoch": int(time.time()),
+        }), encoding="utf-8")
+    except OSError as exc:
+        log.warning("Could not write %s: %s", COLLECTOR_PROVEN_FILE, exc)
+
+
+def poll_source(aw: AWClient, state: State, cfg: Config, log: logging.Logger) -> None:
+    """Read whichever source this PC is on, changing over when the collector is ready."""
+    if state.get_setting("source") != "collector":
+        ready = _collector_status() is not None and any(p.stat().st_size for p in _collector_files())
+        try:
+            poll_once(aw, state, cfg, log)
+        except requests.RequestException as exc:
+            if not ready:
+                log.warning("Waiting for the collector's first events (ActivityWatch not reachable: %s)", exc)
+        if not ready:
+            return
+        state.set_setting("collector_not_before", str(state.last_queued_end()))
+        state.set_setting("collector_since", str(time.time()))
+        state.set_setting("source", "collector")
+        log.info("Now using the RR-IT Insight Collector instead of ActivityWatch")
+    poll_collector(state, log)
+
+
 def main() -> None:
     # Built with --noconsole for real installs (see build.yml), so there is
     # no console to print to — sys.stdout/stderr are None, and a plain
@@ -1244,9 +1385,7 @@ def main() -> None:
 
     while True:
         try:
-            poll_once(aw, state, cfg, log)
-        except requests.RequestException as exc:
-            log.warning("Could not reach local ActivityWatch API: %s", exc)
+            poll_source(aw, state, cfg, log)
         except Exception:
             log.exception("Unexpected error during poll — continuing")
 

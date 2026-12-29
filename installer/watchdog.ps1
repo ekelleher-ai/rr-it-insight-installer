@@ -75,6 +75,93 @@ if ($service) {
     Write-Log "Pusher service '$pusherServiceName' not found - nothing to do (not installed on this machine, or the installer needs re-running)."
 }
 
+# --- Collector service (v2.1.0+) ------------------------------------------
+# Records app and website use (replaced ActivityWatch).
+
+$collectorName = 'RR-IT Insight Collector'
+$collector = Get-Service -Name $collectorName -ErrorAction SilentlyContinue
+if ($collector) {
+    $cw = Get-CimInstance -ClassName Win32_Service -Filter "Name='$collectorName'" -ErrorAction SilentlyContinue
+    if ($cw -and $cw.StartMode -eq 'Disabled') {
+        Write-Log "Collector service was Disabled - re-enabling (Automatic start)."
+        & sc.exe config $collectorName start= auto | Out-Null
+    }
+    if ($collector.Status -ne 'Running') {
+        Write-Log "Collector service was not running (status: $($collector.Status)) - starting it."
+        Start-Service -Name $collectorName -ErrorAction SilentlyContinue
+    }
+} else {
+    Write-Log "Collector service '$collectorName' not found - the installer needs re-running."
+}
+
+# --- Remove ActivityWatch once the collector is proven (v2.1.0+) -----------
+# Only when the pusher says the collector has been the source for 4+ hours,
+# has delivered 30+ minutes of real activity, and did so within the last day.
+# Until then ActivityWatch is left exactly as it was. Never touches a copy of
+# ActivityWatch unless this PC had RR-IT Insight's own task or policy for it.
+
+$awExtensionId = 'nglaklhklhcoonedhgnpgddginnjdadi'
+
+function Test-CollectorProven {
+    $file = Join-Path (Split-Path -Parent $PSCommandPath) 'collector-proven.json'
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    try { $p = Get-Content -LiteralPath $file -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop } catch { return $false }
+    $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    return (($now - [int64]$p.sinceEpoch) -ge 14400) -and ([int64]$p.activeSeconds -ge 1800) -and (($now - [int64]$p.lastEpoch) -le 86400)
+}
+
+function Get-OurForcelistKeys {
+    foreach ($k in 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist', 'HKLM:\SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist') {
+        $item = Get-Item -LiteralPath $k -ErrorAction SilentlyContinue
+        if (-not $item) { continue }
+        foreach ($n in $item.GetValueNames()) {
+            # Only OUR entry: another product's forced extension may sit beside it.
+            if ([string]$item.GetValue($n) -like "$awExtensionId*") { [pscustomobject]@{ Path = $k; Name = $n } }
+        }
+    }
+}
+
+function Remove-ActivityWatch {
+    $task = Get-ScheduledTask -TaskName 'RR-IT Insight ActivityWatch' -ErrorAction SilentlyContinue
+    $policies = @(Get-OurForcelistKeys)
+    if (-not $task -and $policies.Count -eq 0) { return }
+
+    Write-Log 'Collector proven on this PC - removing ActivityWatch and its browser extension policy.'
+    if ($task) { Stop-ScheduledTask -TaskName $task.TaskName -ErrorAction SilentlyContinue }
+    Get-Process -Name 'aw-qt', 'aw-server', 'aw-server-rust', 'aw-watcher-afk', 'aw-watcher-window' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+
+    $dirs = @("${env:ProgramFiles(x86)}\ActivityWatch", "$env:ProgramFiles\ActivityWatch")
+    $left = $false
+    foreach ($d in $dirs) {
+        $un = Join-Path $d 'unins000.exe'
+        if (Test-Path -LiteralPath $un) {
+            $proc = Start-Process -FilePath $un -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -WindowStyle Hidden -PassThru
+            if ($proc) { $proc | Wait-Process -Timeout 300 -ErrorAction SilentlyContinue }
+            Start-Sleep -Seconds 5
+        }
+        if (Test-Path -LiteralPath (Join-Path $d 'aw-qt.exe')) { $left = $true }
+    }
+    # Older installs put it in a user's own profile. SYSTEM must not run a
+    # program from a folder a user can write to, so stop it starting instead.
+    foreach ($p in (Get-ChildItem -Path "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue)) {
+        $lnk = Join-Path $p.FullName 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\ActivityWatch.lnk'
+        if (Test-Path -LiteralPath $lnk) { Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath (Join-Path $p.FullName 'AppData\Local\Programs\ActivityWatch\aw-qt.exe')) {
+            Write-Log "ActivityWatch in $($p.Name)'s profile: stopped and no longer starts, but it is still listed for that user to uninstall."
+        }
+    }
+    if ($left) { Write-Log 'ActivityWatch is still present - will try again next run.'; return }
+
+    foreach ($e in $policies) { Remove-ItemProperty -LiteralPath $e.Path -Name $e.Name -ErrorAction SilentlyContinue }
+    if ($task) { Unregister-ScheduledTask -TaskName $task.TaskName -Confirm:$false -ErrorAction SilentlyContinue }
+    Write-Log 'ActivityWatch removed.'
+}
+
+if ($collector -and (Test-CollectorProven)) {
+    try { Remove-ActivityWatch } catch { Write-Log "ActivityWatch removal error: $($_.Exception.Message)" }
+}
+
 # --- USB Watcher Scheduled Task -----------------------------------------
 
 $usbTaskName = 'RR-IT Insight USB Watcher'

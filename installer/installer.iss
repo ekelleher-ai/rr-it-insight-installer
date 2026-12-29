@@ -3,50 +3,22 @@
 ; Built with Inno Setup (compiled by the GitHub Actions workflow in
 ; .github/workflows/build.yml, which runs on a Windows runner).
 ;
-; What this does, in order, when an admin runs the resulting .exe and
-; clicks through the UAC prompt:
-;   1. Asks for this client's Client ID + Ingest API Key (given to them
-;      by RR-IT) on a custom wizard page.
-;   2. Silently installs ActivityWatch (bundled AW installer, run with
-;      /VERYSILENT since AW itself is also built with Inno Setup).
-;   3. Copies the compiled pusher (aw_pusher.exe, built by PyInstaller —
-;      no Python runtime needed on the client machine) into Program Files,
-;      writing config.json with the Client ID / API key from step 1.
-;   4. Installs the pusher as a genuine Windows Service (via bundled NSSM)
-;      so it starts at boot, runs whether or not anyone is logged on, has
-;      no AC-power condition, and restarts itself on any exit — see the
-;      "Reliability architecture (v2.0.0+)" section in README.md for the
-;      incident (a Scheduled-Task-based pusher/USB watcher found unreliable
-;      for 5 separate reasons) that this replaced.
-;   4a. Registers a Watchdog Scheduled Task (SYSTEM, every 15 minutes) that
-;      re-enables/restarts the Pusher service or USB Watcher task if
-;      something external (an RMM tool, an AV product) disables them.
-;   4b. Adds Windows Defender exclusions for our own folders/processes
-;      (silent, best-effort — no-op if Defender isn't the active AV).
-;      COMODO and McAfee need the same done manually — see README.md.
-;   4c. OPTIONAL, off by default: if the wizard's "USB removable-drive
-;      monitoring" checkbox is ticked, also registers a Scheduled Task
-;      for usb_watcher.exe, built from Task XML with the run-as principal
-;      set to the built-in Users group (so it works for any interactively
-;      logged-on user, no per-user install) and no AC-power condition —
-;      see that script's own header and README.md's "USB removable-drive
-;      monitoring" section for what it does and its limits. Only tick this
-;      for a client who specifically asked for it; it also still requires
-;      this client to be enabled for USB Monitoring in the RR-IT console
-;      before anything is recorded.
-;   5. Force-installs the aw-watcher-web browser extension for BOTH Chrome
-;      and Edge via the ExtensionInstallForcelist registry policy, so it
-;      works whichever browser(s) this client's staff actually use —
-;      unconditionally installing into both is simpler and harmless if a
-;      browser isn't present (the policy just sits unused).
+; What this does, in order, when an admin runs the resulting .exe:
+;   1. Asks for this client's Client ID + Ingest API Key (skipped on a
+;      pre-configured client build and on an auto-update).
+;   2. Installs the RR-IT Insight Collector service (v2.1.0+): records which
+;      app or website is in front and active/idle time. It replaced
+;      ActivityWatch and the browser extension; see collector/ and README.md.
+;   3. Installs the pusher service (via bundled NSSM), which uploads events.
+;   4. Registers the Watchdog task (SYSTEM, every 15 minutes): restarts any of
+;      the above if something disables them, installs approved updates, and
+;      removes ActivityWatch from upgraded PCs once the collector is proven.
+;   5. Adds Windows Defender exclusions for our own folders/processes.
+;      COMODO and McAfee need the same done manually; see README.md.
+;   6. OPTIONAL, off by default: USB removable-drive monitoring task.
 ;
-; Extension ID confirmed against the official Chrome Web Store listing
-; ("ActivityWatch Web Watcher", published by ActivityWatch, linked to
-; github.com/ActivityWatch/aw-watcher-web):
-; https://chromewebstore.google.com/detail/activitywatch-web-watcher/nglaklhklhcoonedhgnpgddginnjdadi
-; Untested on Edge — if Edge's Chrome-Web-Store-via-policy install doesn't
-; work in practice, it may need its own Edge Add-ons listing instead. Worth
-; a one-off test on a spare machine before relying on it for a real client.
+; An upgrade does NOT remove ActivityWatch itself. That is watchdog.ps1's job,
+; later, so a PC where the collector fails keeps reporting as before.
 ;
 ; Uninstalling (via "Uninstall a program" in Windows Settings, or by running
 ; unins000.exe under the install folder) is a FULL removal, not just this
@@ -56,10 +28,9 @@
 ; cancels the service is left with nothing still running or logging.
 
 #define MyAppName "RR-IT Insight Agent"
-#define MyAppVersion "2.0.0.22"
+#define MyAppVersion "2.1.0.0"
 #define MyAppPublisher "Rapid Response IT"
 #define ExtensionId "nglaklhklhcoonedhgnpgddginnjdadi"
-#define ExtensionUpdateUrl "https://clients2.google.com/service/update2/crx"
 
 ; ---- Pre-configured per-client build (optional) ----------------------
 ; build.yml's "Run workflow" form compiles a client-specific installer by
@@ -112,9 +83,8 @@ WizardStyle=modern
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
-; Bundled ActivityWatch installer — staged into installer\staging\ by the
-; CI workflow before compiling this script (see build.yml).
-Source: "staging\activitywatch-setup.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+; Collector: records app/website use (v2.1.0+, built from collector/).
+Source: "staging\rrit_insight_collector.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; Pusher — PyInstaller onefile build, staged by CI.
 Source: "staging\aw_pusher.exe"; DestDir: "{app}"; Flags: ignoreversion
 ; USB watcher — optional add-on, always shipped in the installer but only
@@ -137,6 +107,7 @@ Source: "..\pusher\config.example.json"; DestDir: "{app}"; DestName: "config.jso
 Type: files; Name: "{app}\version.txt"
 Type: files; Name: "{app}\update-target.json"
 Type: files; Name: "{app}\update-status.json"
+Type: files; Name: "{app}\collector-proven.json"
 Type: filesandordirs; Name: "{app}\updates"
 
 [Code]
@@ -146,6 +117,7 @@ const
   // that upgrades must remove, not the new Service.
   LegacyPusherTaskName = 'RR-IT Insight Pusher';
   PusherServiceName = 'RR-IT Insight Pusher';
+  CollectorServiceName = 'RR-IT Insight Collector';
   UsbWatcherTaskName = 'RR-IT Insight USB Watcher';
   WatchdogTaskName = 'RR-IT Insight Watchdog';
   // ActivityWatch run as a Scheduled Task (v2.0.0.18+) so it runs for the
@@ -306,15 +278,6 @@ begin
   StringChangeEx(Result, '"', '\"', True);
 end;
 
-// True when started by the agent's own auto-update (watchdog.ps1 passes
-// /RRITUPDATE=1): ActivityWatch is already installed and running for the
-// user, so it's left alone (running AW's installer as SYSTEM could put a
-// second copy in the wrong profile).
-function IsAgentUpdate(): Boolean;
-begin
-  Result := ExpandConstant('{param:RRITUPDATE|0}') = '1';
-end;
-
 // Keep a hand-added "extra_watch_drives" line (USB4/Thunderbolt NVMe
 // enclosures, see README) across reinstalls and updates — WriteConfigFile
 // otherwise rewrites config.json from scratch.
@@ -379,12 +342,7 @@ begin
   SaveStringToFile(ExpandConstant('{app}\version.txt'), '{#MyAppVersion}', False);
 end;
 
-// ActivityWatch's own installer is silent (/VERYSILENT), so nothing launches
-// it afterwards and nothing guarantees it starts at the next logon either —
-// confirmed by testing: the pusher started before AW did and had to retry
-// for several minutes until AW was opened by hand. This finds wherever AW
-// actually landed (its own installer can go to either location depending on
-// version) and both starts it right away and registers it to autostart.
+// Where an older release put ActivityWatch. Only the uninstaller needs this now.
 function FindActivityWatchExe(): string;
 var
   Candidate: string;
@@ -449,7 +407,7 @@ end;
 // on. Learned the hard way tonight: COMODO silently disabled our Scheduled
 // Task after install with no visible error, so this exists to stop the same
 // class of problem recurring wherever it CAN be prevented automatically.
-procedure AddDefenderExclusions(AppDir, AwDir, ProgramDataDir: string);
+procedure AddDefenderExclusions(AppDir, ProgramDataDir: string);
 var
   ResultCode: Integer;
   PsCommand: string;
@@ -457,8 +415,8 @@ begin
   PsCommand :=
     '-NoProfile -ExecutionPolicy Bypass -Command "' +
     'try { ' +
-    'Add-MpPreference -ExclusionPath @(''' + AppDir + ''', ''' + AwDir + ''', ''' + ProgramDataDir + ''') -ErrorAction SilentlyContinue; ' +
-    'Add-MpPreference -ExclusionProcess @(''aw_pusher.exe'', ''aw-qt.exe'', ''aw-server.exe'', ''aw-watcher-afk.exe'', ''aw-watcher-window.exe'', ''usb_watcher.exe'') -ErrorAction SilentlyContinue ' +
+    'Add-MpPreference -ExclusionPath @(''' + AppDir + ''', ''' + ProgramDataDir + ''') -ErrorAction SilentlyContinue; ' +
+    'Add-MpPreference -ExclusionProcess @(''aw_pusher.exe'', ''rrit_insight_collector.exe'', ''usb_watcher.exe'') -ErrorAction SilentlyContinue ' +
     '} catch { }"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCommand,
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -554,12 +512,12 @@ end;
 // RUNNING. `find` exits 0 only when its search text is present, and
 // sc.exe's "STATE : 4 RUNNING" line is plain ASCII, so this is a safe
 // match. Used instead of nssm.exe's exit code — see InstallPusherService.
-function PusherServiceRunning(): Boolean;
+function ServiceRunning(const ServiceName: string): Boolean;
 var
   ResultCode: Integer;
 begin
   Result := Exec(ExpandConstant('{cmd}'),
-    '/C ' + ExpandConstant('{sys}\sc.exe') + ' query "' + PusherServiceName + '" | ' +
+    '/C ' + ExpandConstant('{sys}\sc.exe') + ' query "' + ServiceName + '" | ' +
     ExpandConstant('{sys}\find.exe') + ' "RUNNING" >nul',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
@@ -624,7 +582,7 @@ begin
   Running := False;
   for Attempt := 1 to 15 do
   begin
-    if PusherServiceRunning() then
+    if ServiceRunning(PusherServiceName) then
     begin
       Running := True;
       Break;
@@ -634,6 +592,48 @@ begin
   if not Running then
     InstallWarnings := InstallWarnings +
       '- The Pusher service was installed but is not running (nssm start exit code ' + IntToStr(StartCode) + ').' + #13#10;
+end;
+
+// Stops the collector and waits for its exe to be released. Its helper in the
+// user's session is the same exe, and Windows ends it with the service.
+procedure StopCollectorService();
+var
+  ResultCode, Attempt: Integer;
+begin
+  Exec(ExpandConstant('{sys}\sc.exe'), 'stop "' + CollectorServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  if ResultCode = 0 then
+    for Attempt := 1 to 12 do
+    begin
+      if not ServiceRunning(CollectorServiceName) then Break;
+      Sleep(1000);
+    end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM rrit_insight_collector.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+// A real Windows service, so no NSSM: LocalSystem, automatic, restarted by
+// Windows 5 s after any failure.
+procedure InstallCollectorService();
+var
+  ResultCode, Attempt: Integer;
+  Sc, Bin: string;
+begin
+  Sc := ExpandConstant('{sys}\sc.exe');
+  Bin := '"\"' + ExpandConstant('{app}\rrit_insight_collector.exe') + '\""';
+  Exec(Sc, 'create "' + CollectorServiceName + '" binPath= ' + Bin + ' start= auto DisplayName= "RR-IT Insight Collector"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Already there (upgrade or reinstall): make sure it is set up the same way.
+  if ResultCode <> 0 then
+    Exec(Sc, 'config "' + CollectorServiceName + '" binPath= ' + Bin + ' start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(Sc, 'description "' + CollectorServiceName + '" "Records app and website use for RR-IT Insight."', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(Sc, 'failure "' + CollectorServiceName + '" reset= 86400 actions= restart/5000/restart/5000/restart/60000', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(Sc, 'start "' + CollectorServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  for Attempt := 1 to 15 do
+  begin
+    if ServiceRunning(CollectorServiceName) then Exit;
+    Sleep(1000);
+  end;
+  InstallWarnings := InstallWarnings +
+    '- The Collector service was installed but is not running. App and website use will not be recorded on this PC.' + #13#10;
 end;
 
 procedure RemovePusherService();
@@ -797,63 +797,6 @@ begin
   Result := Lines;
 end;
 
-// ActivityWatch task (v2.0.0.18+): same shape as the USB Watcher task —
-// built-in Users group principal so it runs for whichever user logs on
-// (never the installing admin's profile), logon + boot triggers, both power
-// conditions off, run only when a user is logged on (AW needs the
-// interactive desktop session; a Session-0 service can't see window focus).
-// Command is aw-qt with --no-gui, so the watchers run with no system-tray
-// icon — nothing for staff to spot or Quit. ExecutionTimeLimit PT0S = no
-// time limit (it runs for the whole session, like the USB watcher).
-function BuildActivityWatchTaskXml(const AwExePath: string): TArrayOfString;
-var
-  Lines: TArrayOfString;
-  Count: Integer;
-begin
-  Count := 0;
-  AddXmlLine(Lines, Count, '<?xml version="1.0"?>');
-  AddXmlLine(Lines, Count, '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">');
-  AddXmlLine(Lines, Count, '  <RegistrationInfo>');
-  AddXmlLine(Lines, Count, '    <Description>RR-IT Insight ActivityWatch tracker. Runs aw-qt --no-gui (no tray icon) for any interactively logged-on user (Users group), started at both logon and boot, with no AC-power condition.</Description>');
-  AddXmlLine(Lines, Count, '  </RegistrationInfo>');
-  AddXmlLine(Lines, Count, '  <Triggers>');
-  AddXmlLine(Lines, Count, '    <LogonTrigger>');
-  AddXmlLine(Lines, Count, '      <Enabled>true</Enabled>');
-  AddXmlLine(Lines, Count, '    </LogonTrigger>');
-  AddXmlLine(Lines, Count, '    <BootTrigger>');
-  AddXmlLine(Lines, Count, '      <Enabled>true</Enabled>');
-  AddXmlLine(Lines, Count, '    </BootTrigger>');
-  AddXmlLine(Lines, Count, '  </Triggers>');
-  AddXmlLine(Lines, Count, '  <Principals>');
-  AddXmlLine(Lines, Count, '    <Principal id="Author">');
-  AddXmlLine(Lines, Count, '      <GroupId>' + SidUsersGroup + '</GroupId>');
-  AddXmlLine(Lines, Count, '      <RunLevel>LeastPrivilege</RunLevel>');
-  AddXmlLine(Lines, Count, '    </Principal>');
-  AddXmlLine(Lines, Count, '  </Principals>');
-  AddXmlLine(Lines, Count, '  <Settings>');
-  AddXmlLine(Lines, Count, '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>');
-  AddXmlLine(Lines, Count, '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>');
-  AddXmlLine(Lines, Count, '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>');
-  AddXmlLine(Lines, Count, '    <AllowHardTerminate>true</AllowHardTerminate>');
-  AddXmlLine(Lines, Count, '    <StartWhenAvailable>true</StartWhenAvailable>');
-  AddXmlLine(Lines, Count, '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>');
-  AddXmlLine(Lines, Count, '    <AllowStartOnDemand>true</AllowStartOnDemand>');
-  AddXmlLine(Lines, Count, '    <Enabled>true</Enabled>');
-  AddXmlLine(Lines, Count, '    <Hidden>false</Hidden>');
-  AddXmlLine(Lines, Count, '    <RunOnlyIfIdle>false</RunOnlyIfIdle>');
-  AddXmlLine(Lines, Count, '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>');
-  AddXmlLine(Lines, Count, '    <Priority>7</Priority>');
-  AddXmlLine(Lines, Count, '  </Settings>');
-  AddXmlLine(Lines, Count, '  <Actions Context="Author">');
-  AddXmlLine(Lines, Count, '    <Exec>');
-  AddXmlLine(Lines, Count, '      <Command>"' + AwExePath + '"</Command>');
-  AddXmlLine(Lines, Count, '      <Arguments>--no-gui</Arguments>');
-  AddXmlLine(Lines, Count, '    </Exec>');
-  AddXmlLine(Lines, Count, '  </Actions>');
-  AddXmlLine(Lines, Count, '</Task>');
-  Result := Lines;
-end;
-
 // Watchdog: SYSTEM principal, fires every 15 minutes starting immediately
 // after registration (StartBoundary is a fixed past date purely so the
 // Repetition interval has a base to count from — combined with the
@@ -940,6 +883,7 @@ var
   Nssm: string;
 begin
   Result := '';
+  StopCollectorService();
   Nssm := NssmExePath();
   if FileExists(Nssm) then
     Exec(Nssm, 'stop "' + PusherServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
@@ -970,66 +914,17 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResultCode: Integer;
-  AwExePath: string;
-  AwDir: string;
 begin
   if CurStep = ssPostInstall then
   begin
     WriteConfigFile;
     GrantUsersAccessToProgramData(ExpandConstant('{commonappdata}\RR-IT Insight'));
 
-    // Step 2: silent ActivityWatch install — never during an auto-update
-    // (see IsAgentUpdate): that runs as SYSTEM, where AW's per-user install
-    // folder isn't even visible, and AW is already installed and running.
-    // /ALLUSERS (v2.0.0.18+) installs AW machine-wide into Program Files so
-    // it's reachable by every user — not per-user into the profile of
-    // whoever ran the installer (which, when an admin enters credentials
-    // over a standard user's session, is the WRONG profile and leaves the
-    // real user with nothing — the RoryMack-L023 case).
-    // Note (v2.0.0.20): AW's installer ignores /NOICONS and still creates
-    // Start menu entries (staff could open AW and change its settings).
-    // watchdog.ps1 removes them for all users - and Step 4a below runs the
-    // watchdog straight after this install, so they're gone within seconds,
-    // and on existing PCs at the watchdog's next 15-minute run.
-    if not IsAgentUpdate() then
-      Exec(ExpandConstant('{tmp}\activitywatch-setup.exe'),
-        '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOICONS /ALLUSERS',
-        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // Step 2: the collector, before the pusher so its first events are waiting.
+    InstallCollectorService();
 
-    // Step 2b (v2.0.0.18+): run ActivityWatch via our own Scheduled Task,
-    // NOT via AW's own autostart shortcut. The task uses the built-in Users
-    // group as principal (so it runs for whichever user is logged on, not
-    // the installing admin) and launches aw-qt with --no-gui (no tray icon,
-    // so staff can't see or Quit it — the monitoring-notice disclosure is
-    // what makes this acceptable, see README). This is the same proven
-    // pattern as the USB Watcher task. First remove AW's own Startup-folder
-    // shortcut (common + per-user) so the tray-icon GUI copy doesn't also
-    // start and double up. Skipped during an auto-update (runs as SYSTEM;
-    // AW is already installed and its task already registered).
-    AwExePath := FindActivityWatchExe();
-    if not IsAgentUpdate() then
-    begin
-      DeleteFile(ExpandConstant('{commonstartup}\ActivityWatch.lnk'));
-      DeleteFile(ExpandConstant('{userstartup}\ActivityWatch.lnk'));
-      if AwExePath <> '' then
-      begin
-        RegisterTaskFromXml(ActivityWatchTaskName, BuildActivityWatchTaskXml(AwExePath));
-        Exec(ExpandConstant('{sys}\schtasks.exe'), '/Run /TN "' + ActivityWatchTaskName + '"',
-          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-      end
-      else
-        InstallWarnings := InstallWarnings +
-          '- ActivityWatch was not found after install, so its auto-start task could not be created. Activity tracking will not run on this PC.' + #13#10;
-    end;
-
-    // Step 3: Windows Defender exclusions — automatic wherever Defender is
-    // the active AV. See AddDefenderExclusions above for why this can't be
-    // done the same way for COMODO/McAfee.
-    // Skipped during an auto-update: the exclusions from the original
-    // install are still in place, and as SYSTEM AW's folder can't be found.
-    AwDir := FindActivityWatchDir();
-    if not IsAgentUpdate() then
-      AddDefenderExclusions(ExpandConstant('{app}'), AwDir, ExpandConstant('{commonappdata}\RR-IT Insight'));
+    // Step 3: Windows Defender exclusions, wherever Defender is the active AV.
+    AddDefenderExclusions(ExpandConstant('{app}'), ExpandConstant('{commonappdata}\RR-IT Insight'));
 
     // Step 4: Pusher as a Windows Service (v2.0.0+) — see the "v2.0.0
     // reliability rework" section above for why this replaced the old
@@ -1060,12 +955,6 @@ begin
     begin
       RemoveTaskIfExists(UsbWatcherTaskName);
     end;
-
-    // Step 5: force-install aw-watcher-web for Chrome AND Edge.
-    RegWriteStringValue(HKLM, 'SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist', '1',
-      '{#ExtensionId};{#ExtensionUpdateUrl}');
-    RegWriteStringValue(HKLM, 'SOFTWARE\Policies\Microsoft\Edge\ExtensionInstallForcelist', '1',
-      '{#ExtensionId};{#ExtensionUpdateUrl}');
 
     // SuppressibleMsgBox rather than MsgBox so an unattended
     // /VERYSILENT /SUPPRESSMSGBOXES install (RMM) never blocks on a dialog;
@@ -1101,11 +990,13 @@ begin
   begin
     // Ask once, up front, since removing ActivityWatch is a bigger action
     // than a normal "uninstall this app" click and worth confirming.
-    RemoveAw := MsgBox(
-      'This will also stop and remove ActivityWatch, the tracking agent ' +
-      'RR-IT Insight installed on this computer, along with its logged ' +
-      'activity data. Continue?',
-      mbConfirmation, MB_YESNO);
+    // Only PCs upgraded from before v2.1.0 can still have it.
+    RemoveAw := IDNO;
+    if FindActivityWatchDir() <> '' then
+      RemoveAw := MsgBox(
+        'This will also stop and remove ActivityWatch, the tracking agent ' +
+        'RR-IT Insight installed on this computer. Continue?',
+        mbConfirmation, MB_YESNO);
 
     // Step 1: stop everything before touching files — the pusher first
     // (it's what's actively sending data), then AW's own processes so its
@@ -1116,6 +1007,8 @@ begin
     // task name is kept too (harmless no-op on a 2.0.0+-only install)
     // in case this is upgrading straight from a pre-2.0.0 install that
     // somehow still has the legacy task registered.
+    StopCollectorService();
+    Exec(ExpandConstant('{sys}\sc.exe'), 'delete "' + CollectorServiceName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     RemovePusherService();
     Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /F /TN "' + LegacyPusherTaskName + '"',
       '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

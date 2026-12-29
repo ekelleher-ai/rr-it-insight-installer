@@ -28,9 +28,12 @@ on:
         required: false
         default: false
 
-# Needed so GITHUB_TOKEN can create the GitHub Release on tag builds.
+# contents: so GITHUB_TOKEN can create the GitHub Release on tag builds.
+# id-token: so the build can prove who it is to Azure for code signing. No
+# Azure password or key is stored here.
 permissions:
   contents: write
+  id-token: write
 
 jobs:
   build:
@@ -48,6 +51,9 @@ jobs:
         run: |
           pip install -r pusher/requirements.txt
           pip install pyinstaller
+
+      - name: Test the pusher's collector change-over
+        run: python pusher\test_collector.py
 
       - name: Build pusher.exe with PyInstaller
         run: |
@@ -93,30 +99,48 @@ jobs:
           Expand-Archive -Path "$env:RUNNER_TEMP\nssm.zip" -DestinationPath "$env:RUNNER_TEMP\nssm" -Force
           Copy-Item "$env:RUNNER_TEMP\nssm\nssm-2.24\win64\nssm.exe" -Destination "installer\staging\nssm.exe"
 
-      - name: Download latest ActivityWatch Windows installer
+      - name: Build and test the collector
         shell: pwsh
-        env:
-          # Authenticated GitHub API requests get a much higher rate limit
-          # (5000/hr) than anonymous ones (60/hr, shared across every
-          # GitHub-hosted runner on this IP) — anonymous ran out after a
-          # handful of builds in the same hour. GITHUB_TOKEN is injected
-          # automatically by Actions, no setup needed.
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # PINNED to ActivityWatch v0.13.2 (the version every working PC
-          # runs). Do NOT go back to "releases/latest": v0.14.0 (6 Oct 2026)
-          # added a "tauri" edition listed first, the old wildcard picked it,
-          # and it installs differently (no aw-qt.exe, not Inno Setup), so
-          # fresh installs failed with "ActivityWatch was not found after
-          # install" (Mantis Energy, 9 Oct). Move to a newer AW only after
-          # testing it on a PC first.
-          $awTag = "v0.13.2"
-          $awAsset = "activitywatch-$awTag-windows-x86_64-setup.exe"
-          $release = Invoke-RestMethod -Uri "https://api.github.com/repos/ActivityWatch/activitywatch/releases/tags/$awTag" -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }
-          $asset = $release.assets | Where-Object { $_.name -eq $awAsset } | Select-Object -First 1
-          if (-not $asset) { throw "Could not find $awAsset in ActivityWatch release $awTag" }
-          Write-Host "Downloading $($asset.name) from $($asset.browser_download_url)"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile "installer\staging\activitywatch-setup.exe"
+          dotnet run --project collector\tests\Tests.csproj
+          if ($LASTEXITCODE -ne 0) { throw "Collector tests failed" }
+          dotnet build collector\src\Collector.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw "Collector build failed" }
+          Copy-Item collector\src\bin\Release\net472\rrit_insight_collector.exe installer\staging\
+
+      # Code signing as RAPID RESPONSE IT LTD with RR-IT's existing Microsoft
+      # Artifact Signing account. On once these repository VARIABLES are set:
+      # SIGNING_CLIENT_ID, SIGNING_TENANT_ID, SIGNING_SUBSCRIPTION_ID,
+      # SIGNING_ENDPOINT, SIGNING_ACCOUNT, SIGNING_PROFILE (none are secret).
+      # A release (tag) build fails without them, so nothing unsigned ships.
+      - name: Releases must be signed
+        if: startsWith(github.ref, 'refs/tags/v') && vars.SIGNING_CLIENT_ID == ''
+        shell: pwsh
+        run: throw "Code signing is not set up (repository variable SIGNING_CLIENT_ID is empty), refusing to build a release."
+
+      - name: Sign in to Azure for code signing
+        if: vars.SIGNING_CLIENT_ID != ''
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.SIGNING_CLIENT_ID }}
+          tenant-id: ${{ vars.SIGNING_TENANT_ID }}
+          subscription-id: ${{ vars.SIGNING_SUBSCRIPTION_ID }}
+
+      - name: Sign our programs
+        if: vars.SIGNING_CLIENT_ID != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          # Not nssm.exe: that isn't ours.
+          files: |
+            ${{ github.workspace }}\installer\staging\rrit_insight_collector.exe
+            ${{ github.workspace }}\installer\staging\aw_pusher.exe
+            ${{ github.workspace }}\installer\staging\usb_watcher.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Install Inno Setup
         run: choco install innosetup -y --no-progress
@@ -170,6 +194,20 @@ jobs:
             "/DPRESET_USB=$usb" `
             installer\installer.iss
           if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+      # Before the manifest: signing changes the file, and the manifest
+      # records the size and SHA-256 every PC checks.
+      - name: Sign the installer
+        if: vars.SIGNING_CLIENT_ID != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files: ${{ github.workspace }}\installer\Output\${{ steps.flavour.outputs.artifact }}.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
 
       - name: Sign release manifest (auto-update)
         if: steps.flavour.outputs.preset != 'true'
