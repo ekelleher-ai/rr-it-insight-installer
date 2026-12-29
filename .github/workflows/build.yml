@@ -41,7 +41,7 @@ jobs:
     # The SIGNING_* variables live in the protected "signing" environment, and
     # Azure only trusts builds running in it. The environment itself limits
     # which branches and tags may use it. Other branches build unsigned.
-    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/collector-v2.1') && 'signing' || '' }}
+    environment: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && 'signing' || '' }}
     steps:
       - name: Checkout
         uses: actions/checkout@v7.0.1
