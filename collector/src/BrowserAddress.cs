@@ -23,7 +23,7 @@ namespace RRIT.Insight
         volatile bool _busy;
         DateTime _busySince;
 
-        IntPtr _hwnd; string _title, _url; DateTime _readAt, _searchedAt;
+        IntPtr _hwnd; string _title, _url, _next; DateTime _readAt, _searchedAt;
         AutomationElement _bar;
         public string LastError = "";
 
@@ -64,7 +64,7 @@ namespace RRIT.Insight
             bool newWindow = r.Hwnd != _hwnd, newTitle = newWindow || r.Title != _title;
             if (!newTitle && (now - _readAt).TotalSeconds < 3) return;
             if (newWindow) { _bar = null; _searchedAt = DateTime.MinValue; }
-            if (newTitle) _url = null;              // never carry an address over to another page
+            if (newTitle) _url = _next = null;      // never carry an address over to another page
             _hwnd = r.Hwnd; _title = r.Title; _readAt = now;
 
             AutomationElement root = AutomationElement.FromHandle(r.Hwnd);
@@ -85,7 +85,13 @@ namespace RRIT.Insight
                     if (_bar.Current.HasKeyboardFocus) return;
                     object p;
                     if (_bar.TryGetCurrentPattern(ValuePattern.Pattern, out p))
-                        _url = Text.ToUrl(((ValuePattern)p).Current.Value);
+                    {
+                        string url = Text.ToUrl(((ValuePattern)p).Current.Value);
+                        // On a click the address changes a moment before the title. Under the
+                        // old title, only believe a new address if it's still there next second.
+                        if (_url == null || url == _url || url == _next) { _url = url; _next = null; }
+                        else { _next = url; _readAt = now.AddSeconds(-3); }
+                    }
                     return;
                 }
                 catch (ElementNotAvailableException) { _bar = null; }

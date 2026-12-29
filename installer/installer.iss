@@ -28,7 +28,7 @@
 ; cancels the service is left with nothing still running or logging.
 
 #define MyAppName "RR-IT Insight Agent"
-#define MyAppVersion "2.1.0.0"
+#define MyAppVersion "2.1.0.1"
 #define MyAppPublisher "Rapid Response IT"
 #define ExtensionId "nglaklhklhcoonedhgnpgddginnjdadi"
 
@@ -407,6 +407,10 @@ end;
 // on. Learned the hard way tonight: COMODO silently disabled our Scheduled
 // Task after install with no visible error, so this exists to stop the same
 // class of problem recurring wherever it CAN be prevented automatically.
+// The collector is deliberately NOT a process exclusion: that would skip scanning
+// of any file opened by any program with that name, and the collector only uses
+// the two folders excluded here. ActiveGuard's policy doesn't list it either.
+// The Remove- line tidies PCs that ran the 2.1.0.0 test build, which added it.
 procedure AddDefenderExclusions(AppDir, ProgramDataDir: string);
 var
   ResultCode: Integer;
@@ -416,7 +420,8 @@ begin
     '-NoProfile -ExecutionPolicy Bypass -Command "' +
     'try { ' +
     'Add-MpPreference -ExclusionPath @(''' + AppDir + ''', ''' + ProgramDataDir + ''') -ErrorAction SilentlyContinue; ' +
-    'Add-MpPreference -ExclusionProcess @(''aw_pusher.exe'', ''rrit_insight_collector.exe'', ''usb_watcher.exe'') -ErrorAction SilentlyContinue ' +
+    'Add-MpPreference -ExclusionProcess @(''aw_pusher.exe'', ''usb_watcher.exe'') -ErrorAction SilentlyContinue; ' +
+    'Remove-MpPreference -ExclusionProcess ''rrit_insight_collector.exe'' -ErrorAction SilentlyContinue ' +
     '} catch { }"';
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), PsCommand,
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

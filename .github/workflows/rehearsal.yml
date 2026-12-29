@@ -50,11 +50,14 @@ jobs:
           Check ((Get-Service 'RR-IT Insight Pusher').Status -eq 'Running') 'old uploader running'
           "=== upgrade, exactly as the auto-updater runs it"
           Start-Process installer\Output\RR-IT-Insight-Setup.exe '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /RRITUPDATE=1 /LOG=up.log' -Wait
-          Check ((Get-Content "$app\version.txt") -eq '2.1.0.0') 'version is 2.1.0.0'
+          Check ((Get-Content "$app\version.txt") -eq '2.1.0.1') 'version is 2.1.0.1'
           Check ((Get-Service 'RR-IT Insight Collector').Status -eq 'Running') 'collector service running'
           Check ((Get-Service 'RR-IT Insight Pusher').Status -eq 'Running') 'uploader running after upgrade'
           Check (Test-Path "${env:ProgramFiles(x86)}\ActivityWatch\aw-qt.exe") 'ActivityWatch left alone by the upgrade'
           Select-String up.log -Pattern 'warnings:|did not|Failed to' | ForEach-Object Line
+          $mp = Get-MpPreference -ErrorAction SilentlyContinue
+          "Defender exclusions: $($mp.ExclusionPath -join '; ') | $($mp.ExclusionProcess -join '; ')"
+          Check (-not ($mp.ExclusionProcess -match 'rrit_insight_collector')) 'collector is not a Defender process exclusion'
           "=== browser"
           $edge = "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe"
           Start-Process $edge '--no-first-run --new-window https://example.com/some/page'

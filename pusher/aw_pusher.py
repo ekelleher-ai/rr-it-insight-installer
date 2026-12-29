@@ -133,7 +133,7 @@ VERSION_FILE = _app_dir() / "version.txt"
 # (LocalSystem) and the SYSTEM watchdog can.
 UPDATE_TARGET_FILE = _app_dir() / "update-target.json"
 UPDATE_STATUS_FILE = _app_dir() / "update-status.json"
-AGENT_VERSION_FALLBACK = "2.1.0.0"
+AGENT_VERSION_FALLBACK = "2.1.0.1"
 DEFAULT_STATE_DIR = _DATA_DIR / "state"
 DEFAULT_LOG_PATH = _DATA_DIR / "pusher.log"
 

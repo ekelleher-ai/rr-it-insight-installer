@@ -68,7 +68,7 @@ investigation continues separately from this reliability rework.
 This should be tested end-to-end on a real Windows machine (ideally the Test
 Clint pilot laptop again) before being relied on for other clients.
 
-## v2.1.0.0: RR-IT Insight Collector replaces ActivityWatch
+## v2.1.0.1: RR-IT Insight Collector replaces ActivityWatch
 
 `collector/` is RR-IT's own recorder: one small .NET Framework 4.7.2 program
 (built into Windows, no runtime to install). It replaces ActivityWatch **and**
