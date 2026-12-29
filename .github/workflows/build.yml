@@ -27,6 +27,10 @@ on:
         type: boolean
         required: false
         default: false
+      recipient_cert:
+        description: "Base64 of a PEM certificate to lock a pre-configured installer to. Required when client_slug is set."
+        required: false
+        default: ""
 
 # contents: so GITHUB_TOKEN can create the GitHub Release on tag builds.
 # id-token: so the build can prove who it is to Azure for code signing. No
@@ -156,6 +160,7 @@ jobs:
         env:
           CLIENT_SLUG: ${{ inputs.client_slug }}
           CLIENT_ID: ${{ inputs.client_id }}
+          RECIPIENT_CERT: ${{ inputs.recipient_cert }}
         run: |
           $slug = ($env:CLIENT_SLUG ?? "").Trim()
           if ($slug -eq "") {
@@ -166,6 +171,7 @@ jobs:
           }
           if ($slug -notmatch '^[A-Za-z0-9]+$') { throw "client_slug must be letters/digits only, got '$slug'" }
           if (($env:CLIENT_ID ?? "").Trim() -eq "") { throw "client_id is required for a pre-configured build" }
+          if (($env:RECIPIENT_CERT ?? "").Trim() -eq "") { throw "recipient_cert is required for a pre-configured build: this repository is public, so the installer (which holds the client's key) is only ever uploaded encrypted" }
           "preset=true" >> $env:GITHUB_OUTPUT
           "slug=$slug" >> $env:GITHUB_OUTPUT
           "secret_name=INGEST_KEY_$($slug.ToUpper())" >> $env:GITHUB_OUTPUT
@@ -233,7 +239,34 @@ jobs:
           pip install cryptography
           python installer\sign_release.py installer\installer.iss installer\Output\RR-IT-Insight-Setup.exe
 
+      # The repository is public, so anyone signed in to GitHub can download
+      # run artifacts. A pre-configured installer holds the client's ingest
+      # key, so it is encrypted here and only the holder of the matching
+      # private key can open it. The plain .exe is never uploaded.
+      - name: Lock the pre-configured installer
+        if: steps.flavour.outputs.preset == 'true'
+        shell: pwsh
+        env:
+          RECIPIENT_CERT: ${{ inputs.recipient_cert }}
+        run: |
+          $exe = "installer\Output\${{ steps.flavour.outputs.artifact }}.exe"
+          [IO.File]::WriteAllBytes("$PWD\recipient.pem", [Convert]::FromBase64String($env:RECIPIENT_CERT.Trim()))
+          New-Item -ItemType Directory -Force locked | Out-Null
+          & "C:\Program Files\Git\usr\bin\openssl.exe" cms -encrypt -binary -aes-256-cbc -outform DER -in $exe -out "locked\${{ steps.flavour.outputs.artifact }}.exe.cms" recipient.pem
+          if ($LASTEXITCODE -ne 0) { throw "Encryption failed" }
+          "SHA-256 of the unlocked installer: $((Get-FileHash $exe -Algorithm SHA256).Hash)"
+
+      - name: Upload locked pre-configured installer
+        if: steps.flavour.outputs.preset == 'true'
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: ${{ steps.flavour.outputs.artifact }}-locked
+          path: locked\*.cms
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Upload installer artifact
+        if: steps.flavour.outputs.preset != 'true'
         uses: actions/upload-artifact@v7.0.1
         with:
           name: ${{ steps.flavour.outputs.artifact }}
